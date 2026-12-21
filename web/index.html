@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base href="$FLUTTER_BASE_HREF">
+
+  <meta charset="UTF-8">
+  <meta content="IE=Edge" http-equiv="X-UA-Compatible">
+  <meta name="description" content="Gesture Synth - turn palm movement into music.">
+
+  <!-- iOS meta tags & icons -->
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="gesture_synth">
+  <link rel="apple-touch-icon" href="icons/Icon-192.png">
+
+  <!-- Favicon -->
+  <link rel="icon" type="image/png" href="favicon.png"/>
+
+  <title>Gesture Synth</title>
+  <link rel="manifest" href="manifest.json">
+</head>
+<body>
+  <!-- MediaPipe Tasks Vision (Hand Landmarker) bridge for Flutter web Webcam mode. -->
+  <script type="module">
+    const VISION_BUNDLE_URL =
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+    const VISION_WASM_URL =
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+    const HAND_MODEL_URL =
+      "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+    let handLandmarker = null;
+    let videoEl = null;
+    let stream = null;
+    let rafId = 0;
+    let running = false;
+    let lastVideoTime = -1;
+    let lastEmitTs = 0;
+    let onLandmarksCb = null;
+    let onErrorCb = null;
+
+    function styleVideo(el) {
+      el.autoplay = true;
+      el.playsInline = true;
+      el.muted = true;
+      el.style.width = "100%";
+      el.style.height = "100%";
+      el.style.objectFit = "cover";
+      el.style.transform = "scaleX(-1)";
+      el.style.pointerEvents = "none";
+      el.style.display = "block";
+    }
+
+    function mapCover(x, y, el) {
+      const vw = el.videoWidth;
+      const vh = el.videoHeight;
+      const cw = el.clientWidth;
+      const ch = el.clientHeight;
+      if (!vw || !vh || !cw || !ch) return [x, y];
+      const videoAspect = vw / vh;
+      const viewAspect = cw / ch;
+      if (viewAspect > videoAspect) {
+        const visibleFrac = videoAspect / viewAspect;
+        const offset = (1 - visibleFrac) / 2;
+        return [x, (y - offset) / visibleFrac];
+      }
+      const visibleFrac = viewAspect / videoAspect;
+      const offset = (1 - visibleFrac) / 2;
+      return [(x - offset) / visibleFrac, y];
+    }
+
+    async function ensureLandmarker() {
+      if (handLandmarker) return handLandmarker;
+      const visionPkg = await import(VISION_BUNDLE_URL);
+      const vision = await visionPkg.FilesetResolver.forVisionTasks(
+        VISION_WASM_URL
+      );
+      try {
+        handLandmarker = await visionPkg.HandLandmarker.createFromOptions(
+          vision,
+          {
+            baseOptions: {
+              modelAssetPath: HAND_MODEL_URL,
+              delegate: "GPU",
+            },
+            runningMode: "VIDEO",
+            numHands: 2,
+          }
+        );
+      } catch (_) {
+        // Fallback to CPU delegate when WebGL/GPU is unavailable.
+        handLandmarker = await visionPkg.HandLandmarker.createFromOptions(
+          vision,
+          {
+            baseOptions: {
+              modelAssetPath: HAND_MODEL_URL,
+              delegate: "CPU",
+            },
+            runningMode: "VIDEO",
+            numHands: 2,
+          }
+        );
+      }
+      return handLandmarker;
+    }
+
+    function emit(arr) {
+      if (typeof onLandmarksCb === "function") {
+        onLandmarksCb(arr);
+      }
+    }
+
+    function emitError(err) {
+      const msg = err && err.message ? err.message : String(err);
+      if (typeof onErrorCb === "function") {
+        onErrorCb(msg);
+      }
+    }
+
+    function loop() {
+      if (!running || !videoEl) return;
+      try {
+        if (
+          handLandmarker &&
+          videoEl.readyState >= 2 &&
+          videoEl.currentTime !== lastVideoTime
+        ) {
+          lastVideoTime = videoEl.currentTime;
+          const nowMs = performance.now();
+          const ts = Math.max(nowMs, lastEmitTs + 1);
+          lastEmitTs = ts;
+          const result = handLandmarker.detectForVideo(videoEl, ts);
+          if (result && result.landmarks && result.landmarks.length > 0) {
+            const handsOut = [];
+            const maxHands = Math.min(2, result.landmarks.length);
+            for (let h = 0; h < maxHands; h++) {
+              const hand = result.landmarks[h];
+              if (!hand || hand.length < 21) continue;
+              const out = new Array(42);
+              for (let i = 0; i < 21; i++) {
+                const mirroredX = 1.0 - hand[i].x;
+                const rawY = hand[i].y;
+                const mapped = mapCover(mirroredX, rawY, videoEl);
+                out[i * 2] = mapped[0];
+                out[i * 2 + 1] = mapped[1];
+              }
+              handsOut.push(out);
+            }
+            emit(handsOut.length > 0 ? handsOut : null);
+          } else {
+            emit(null);
+          }
+        }
+      } catch (err) {
+        emitError(err);
+      }
+      rafId = window.requestAnimationFrame(loop);
+    }
+
+    window.gestureSynthWebcam = {
+      attachVideo(el) {
+        if (!el) return;
+        styleVideo(el);
+        videoEl = el;
+        if (stream && videoEl.srcObject !== stream) {
+          videoEl.srcObject = stream;
+          videoEl.play().catch(() => {});
+        }
+      },
+
+      async start(onLandmarks, onError) {
+        onLandmarksCb = onLandmarks;
+        onErrorCb = onError;
+        if (running) return;
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error("Webcam API is unavailable in this browser.");
+        }
+
+        await ensureLandmarker();
+
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: "user",
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          },
+          audio: false,
+        });
+
+        if (!videoEl) {
+          videoEl = document.createElement("video");
+          styleVideo(videoEl);
+        }
+        videoEl.srcObject = stream;
+        await videoEl.play();
+
+        lastVideoTime = -1;
+        lastEmitTs = 0;
+        running = true;
+        rafId = window.requestAnimationFrame(loop);
+      },
+
+      stop() {
+        running = false;
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (stream) {
+          for (const track of stream.getTracks()) {
+            track.stop();
+          }
+          stream = null;
+        }
+        if (videoEl) {
+          videoEl.srcObject = null;
+        }
+        lastVideoTime = -1;
+        emit(null);
+        onLandmarksCb = null;
+        onErrorCb = null;
+      },
+    };
+  </script>
+
+  <!-- init_soloud.js picks the right WASM build (single- or
+       multi-threaded) at runtime and loads its JS glue dynamically. -->
+  <script src="assets/packages/flutter_soloud/web/init_soloud.js" defer></script>
+  <script src="flutter_bootstrap.js" async></script>
+</body>
+</html>

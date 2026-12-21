@@ -1,0 +1,1 @@
+flutter pub add permission_handler flutter_soloud flutter_riverpod shared_preferences
